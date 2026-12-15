@@ -20,9 +20,16 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
+def register_body(username, pk, sk, message=None, context=None):
+    """A valid /register body: the public key plus a proof-of-possession signature."""
+    message = message if message is not None else crypto.build_register_message(username, pk)
+    sig = sign(sk, message, context=context or config.SIGNING_CONTEXT)
+    return {"username": username, "public_key": b64(pk), "signature": b64(sig)}
+
+
 def register(client, username="alice"):
     pk, sk = keygen()
-    r = client.post("/register", json={"username": username, "public_key": b64(pk)})
+    r = client.post("/register", json=register_body(username, pk, sk))
     assert r.status_code == 201
     return pk, sk
 
@@ -117,9 +124,73 @@ def test_bad_failed_attempt_burns_challenge(client):
 
 def test_duplicate_username_and_bad_key(client):
     register(client)
+    pk, sk = keygen()
+    assert client.post("/register", json=register_body("alice", pk, sk)).status_code == 409
+    short = {"username": "carol", "public_key": b64(b"short"), "signature": b64(b"x")}
+    assert client.post("/register", json=short).status_code == 400
+
+
+def test_registration_requires_proof_of_possession(client):
+    pk, sk = keygen()
+    _, other_sk = keygen()
+    # someone who only knows the public key cannot sign for it
+    forged = register_body("alice", pk, other_sk)
+    assert client.post("/register", json=forged).status_code == 400
+    # a signature meant for another username does not transfer
+    wrong_name = register_body("alice", pk, sk, message=crypto.build_register_message("mallory", pk))
+    assert client.post("/register", json=wrong_name).status_code == 400
+    # a signature over a different public key does not transfer
+    pk2, _ = keygen()
+    wrong_key = register_body("alice", pk, sk, message=crypto.build_register_message("alice", pk2))
+    assert client.post("/register", json=wrong_key).status_code == 400
+    # the wrong context string is rejected
+    assert client.post("/register", json=register_body("alice", pk, sk, context=b"other-app")).status_code == 400
+    # none of the failed attempts took the username, so the genuine registration still succeeds
+    assert client.post("/register", json=register_body("alice", pk, sk)).status_code == 201
+
+
+def test_login_signature_cannot_be_used_to_register_and_vice_versa(client):
+    pk, sk = keygen()
+    login_style = register_body("alice", pk, sk, message=crypto.build_message(b"\x00" * 32, "alice"))
+    assert client.post("/register", json=login_style).status_code == 400
+    # and a registration signature is not a valid login signature
+    register(client, "bob")  # separate account so the key above stays unregistered
+    pk_b, sk_b = keygen()
+    reg_sig = sign(sk_b, crypto.build_register_message("alice", pk_b), context=config.SIGNING_CONTEXT)
+    assert not crypto.verify_signature(pk_b, crypto.build_message(b"\x00" * 32, "alice"), reg_sig)
+
+
+@pytest.mark.parametrize("name", ["alice\n", "alice ", " alice", "al", "a" * 33, "ali/ce", "alicé", "alice\x00"])
+def test_usernames_with_odd_characters_are_rejected(client, name):
+    """Includes the trailing-newline case that a plain `$` regex would let through."""
+    pk, sk = keygen()
+    r = client.post("/register", json=register_body(name, pk, sk))
+    assert r.status_code == 400
+    assert client.post("/login/challenge", json={"username": name}).status_code == 400
+
+
+def test_missing_signature_is_a_validation_error(client):
     pk, _ = keygen()
-    assert client.post("/register", json={"username": "alice", "public_key": b64(pk)}).status_code == 409
-    assert client.post("/register", json={"username": "carol", "public_key": b64(b"short")}).status_code == 400
+    assert client.post("/register", json={"username": "alice", "public_key": b64(pk)}).status_code == 422
+
+
+def test_register_and_login_messages_are_framed_unambiguously():
+    # ("ab", "c") and ("a", "bc") must not collide: the length prefixes see to that
+    a = crypto._frame([b"ab", b"c"])
+    b = crypto._frame([b"a", b"bc"])
+    assert a != b
+    assert crypto.build_register_message("alice", b"k" * 10) != crypto.build_message(b"k" * 10, "alice")
+
+
+def test_security_headers_on_api_responses_but_docs_stay_usable(client):
+    r = client.get("/params")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["cache-control"] == "no-store"
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp and "unsafe-inline" not in csp
+    # Swagger UI needs inline script and a CDN, so /docs is exempt from the strict policy
+    assert "content-security-policy" not in client.get("/docs").headers
 
 
 def test_logout_invalidates_session(client):

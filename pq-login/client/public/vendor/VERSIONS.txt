@@ -1,0 +1,8 @@
+Contents of noble-ml-dsa.js (ML-DSA, FIPS 204), bundled with esbuild:
+  @noble/post-quantum 0.8.0  (MIT)
+  @noble/curves       2.5.0  (MIT)
+  @noble/hashes       2.5.0  (MIT)
+  esbuild             0.28.2
+
+The library states it has not been independently audited and does not claim
+constant-time execution. See docs/DESIGN.md before relying on it.

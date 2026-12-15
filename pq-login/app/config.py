@@ -1,5 +1,10 @@
 """Central configuration. Override via environment variables."""
 import os
+from pathlib import Path
+
+# Directory of static browser-client files served at "/". Only this folder is
+# served; the client's build and test tooling lives outside it.
+CLIENT_DIR = Path(os.getenv("PQ_CLIENT_DIR", Path(__file__).resolve().parent.parent / "client" / "public"))
 
 # Domain-separation string bound into every signature (FIPS 204 "context").
 # A signature made for this app cannot be replayed against any other service.

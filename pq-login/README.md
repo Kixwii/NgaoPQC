@@ -20,9 +20,54 @@ Run the tests in a second terminal, with the venv active:
 pytest -q
 ```
 
+Then open <http://localhost:8000/> for the login page (the server serves `client/public`).
+`localhost` is a secure context, so WebCrypto and IndexedDB work without HTTPS; any other
+hostname needs HTTPS. The relying-party id the client signs over is the page's hostname, so
+set `PQ_RP_ID` to match it.
+
 `uvicorn` is installed into the virtual environment, so it is only on your
 PATH after `source .venv/bin/activate`. Running `python -m uvicorn` avoids
 PATH problems entirely.
+
+## Browser client (`client/`)
+
+The shipped bundle is committed, so running the app needs no Node. To rebuild or test:
+
+```bash
+cd client
+npm install
+npm run build     # rebuilds public/vendor/noble-ml-dsa.js and its .sha256
+npm test          # 47 tests: protocol, vault, flows (no browser)
+```
+
+`pytest` additionally runs `tests/test_interop.py` (Node client against the live server) and
+`tests/test_browser.py` (headless Chromium through Playwright). Both skip themselves if Node,
+Playwright or Chromium are missing.
+
+```
+client/public/index.html, app.js, styles.css   UI wiring only, no inline script or style
+client/public/src/protocol.js                  message framing and API client
+client/public/src/mldsa.js                     thin wrapper over the vendored library
+client/public/src/vault.js                     passphrase-encrypted seed (PBKDF2 + AES-GCM)
+client/public/src/storage.js                   IndexedDB and in-memory stores
+client/public/src/flows.js                     create account, sign in, backup, restore
+client/public/vendor/                          bundled @noble/post-quantum + hash, versions, license
+```
+
+What the user experiences: create an account (key made in the browser, registration signed
+as proof of possession), sign in with a passphrase, download a key backup, and restore it on
+another browser or device. The passphrase never leaves the page.
+
+## The math track (`lattice/`)
+
+Teaching-only implementations of LWE, Ring-LWE (with the number-theoretic transform) and a
+toy Fiat-Shamir-with-aborts signature, each with tests. They use toy parameters, make no
+security claim, and are never imported by `app/`. Start with [docs/MATH.md](docs/MATH.md).
+
+```bash
+python -m lattice.demo      # the worked numbers quoted in the guide
+pytest tests/test_lwe.py tests/test_ring.py tests/test_rlwe.py tests/test_signature.py -v
+```
 
 ## Flow
 
@@ -44,15 +89,28 @@ PATH problems entirely.
 
 ## Known gaps (before calling this production)
 
-- **Registration is unauthenticated and proves nothing about key possession.** Add a
-  proof-of-possession signature at register time, plus email or invite verification
+- **Registration is open.** It now proves key possession, but anyone can claim a free username.
+  Add email or invite verification
 - No rate limiting on `/login/challenge` (the table can be filled by anyone)
-- No TLS, CORS or cookie handling; add them in front of the app
-- Private-key storage in the browser is the unsolved part (next step)
-- Account recovery: losing the key means losing the account
-- The library (`pqcrypto`) has not had a formal audit; review it before real users depend on it
+- No TLS, CORS or cookie handling; add TLS in front of the app
+- **Any script that runs on this origin can read the encrypted vault and watch the passphrase
+  field.** The strict CSP is the defense; keep it, and never add third-party scripts to this page
+- **The passphrase is the only protection for a stolen device or backup file.** The vault is
+  offline-attackable, so a weak passphrase is a weak key (PBKDF2 at 600,000 iterations slows
+  guessing, it does not stop it)
+- **No account recovery beyond the backup file.** Browsers can evict IndexedDB (Safari does
+  after about a week without a visit), so the backup is essential
+- The browser library (`@noble/post-quantum` 0.8.0) states in its README that it has not been
+  independently audited and does not claim constant-time execution. I have not checked whether
+  the `pqcrypto` library on the server has had an independent audit. Find out before real users
+  depend on either
+- Usernames are case-sensitive, so `Alice` and `alice` are different accounts
+- I did not check whether browsers ship native WebCrypto ML-DSA; if they do, it would remove
+  the vendored library
 
 ## Next
 
-Browser client: key generation and signing in JS, with the private key kept
-non-extractable or encrypted at rest.
+Pick one: email or invite verification for registration, rate limiting, multiple keys per
+account (so a lost device can be revoked), or a hybrid scheme that pairs ML-DSA with a classical
+signature. In parallel, the exercises at the end of [docs/MATH.md](docs/MATH.md) extend the
+math track.

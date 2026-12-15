@@ -87,7 +87,7 @@ def issue_challenge(username: str) -> bytes:
 
 def consume_challenge(challenge: bytes, username: str) -> bool:
     """Atomically delete the challenge. True only if it existed, belonged to
-    this user and had not exprired. A second call with the same value is False."""
+    this user and had not expired. A second call with the same value is False."""
     with connect() as c: 
         row = c.execute(
             "DELETE FROM challenges WHERE challenge = ? AND username = ? "

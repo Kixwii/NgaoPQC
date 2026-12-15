@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PQ Login</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main class="card">
+    <header>
+      <h1>PQ Login</h1>
+      <p class="lede">Passwordless sign-in secured by a post-quantum signature. Your private key never leaves this device.</p>
+    </header>
+
+    <div id="alert" class="alert" role="status" aria-live="polite" hidden></div>
+
+    <section id="guest" aria-label="Sign in or create an account">
+      <div class="tabs" role="tablist" aria-label="Account actions">
+        <button type="button" role="tab" id="tab-signin" aria-selected="true" aria-controls="panel-signin">Sign in</button>
+        <button type="button" role="tab" id="tab-create" aria-selected="false" aria-controls="panel-create" tabindex="-1">Create account</button>
+        <button type="button" role="tab" id="tab-restore" aria-selected="false" aria-controls="panel-restore" tabindex="-1">Restore key</button>
+      </div>
+
+      <form id="panel-signin" role="tabpanel" aria-labelledby="tab-signin" novalidate>
+        <label for="signin-username">Username</label>
+        <input id="signin-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+        <label for="signin-passphrase">Passphrase</label>
+        <input id="signin-passphrase" name="passphrase" type="password" autocomplete="current-password" required>
+        <p class="hint">It unlocks the key stored on this device. It is never sent anywhere.</p>
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+
+      <form id="panel-create" role="tabpanel" aria-labelledby="tab-create" novalidate hidden>
+        <label for="create-username">Username</label>
+        <input id="create-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required aria-describedby="create-username-hint">
+        <p class="hint" id="create-username-hint">3 to 32 characters: letters, digits, underscore, dot or hyphen.</p>
+        <label for="create-passphrase">Passphrase</label>
+        <input id="create-passphrase" name="passphrase" type="password" autocomplete="new-password" required aria-describedby="create-passphrase-hint">
+        <p class="hint" id="create-passphrase-hint">At least 12 characters. Four random words work well. It encrypts your key on this device, so choose one you can remember: it cannot be recovered.</p>
+        <label for="create-confirm">Confirm passphrase</label>
+        <input id="create-confirm" name="confirm" type="password" autocomplete="new-password" required>
+        <button type="submit" class="primary">Create account</button>
+      </form>
+
+      <form id="panel-restore" role="tabpanel" aria-labelledby="tab-restore" novalidate hidden>
+        <label for="restore-file">Key backup file</label>
+        <input id="restore-file" name="file" type="file" accept=".json,application/json" required>
+        <p class="hint">Use the file you downloaded after creating your account to sign in on a new device or browser. You still need your passphrase.</p>
+        <button type="submit" class="primary">Restore key</button>
+      </form>
+    </section>
+
+    <section id="member" aria-label="Signed in" hidden>
+      <h2>Signed in</h2>
+      <dl>
+        <dt>Account</dt><dd id="member-username"></dd>
+        <dt>Key fingerprint</dt><dd id="member-fingerprint" class="mono"></dd>
+        <dt>Session ends</dt><dd id="member-expiry"></dd>
+      </dl>
+      <p class="hint">The fingerprint identifies your public key. It should be the same on every device you restore this key to.</p>
+      <div class="actions">
+        <button type="button" id="download-backup" class="secondary">Download key backup</button>
+        <button type="button" id="signout" class="primary">Sign out</button>
+      </div>
+    </section>
+
+    <details class="how">
+      <summary>How this works</summary>
+      <ol>
+        <li>Creating an account makes an ML-DSA-65 key pair in your browser. The server stores only the public key (1,952 bytes) and checks a signature that proves you hold the private key.</li>
+        <li>Your private key is stored on this device encrypted with your passphrase (PBKDF2-SHA-256, AES-256-GCM).</li>
+        <li>To sign in, the server sends a random one-time challenge. Your browser signs it together with this site's name and your username, and the server verifies the 3,309-byte signature.</li>
+      </ol>
+      <p class="hint">The signing code is a bundled copy of the noble post-quantum library, which states that it has not been independently audited.</p>
+    </details>
+  </main>
+</body>
+</html>
