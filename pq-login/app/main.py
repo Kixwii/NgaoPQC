@@ -1,182 +1,149 @@
-"""Passwordless login with ML-DSA (FIPS 204) challenge-response.
+"""Encrypted-login server.
 
-Flow
-  0. client signs build_register_message(username, public_key) with its new key
-  1. POST /register           {username, public_key, signature} -> stores public key
-                              (the signature proves the client holds the private key)
-  2. POST /login/challenge    {username}                        -> {challenge}
-  3. client signs build_message(challenge, username) with ML-DSA
-  4. POST /login/verify       {username, challenge, signature}  -> {token}
-  5. GET  /me                 Authorization: Bearer <token>
-
-The browser client in client/public/ is served at "/" (same origin, so no CORS).
+Credentials never travel in the clear at the application layer: each register or login request
+is sealed with keys from a fresh ML-KEM-768 exchange (see pqchannel/core.py). This sits ON TOP
+of TLS, which must still be deployed: the KEM public key the server sends is not authenticated
+by this protocol, so TLS is what stops an active attacker substituting their own.
 """
-import base64
-import binascii
+import json
 import re
+import secrets
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.staticfiles import StaticFiles
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import config, crypto, db
+from pqchannel import core
 
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+from . import config, db, passwords
+from .handshakes import HandshakeStore, StoreFull
 
+_USERNAME = re.compile(r"[A-Za-z0-9_.-]{3,32}")
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(_app):
     db.init()
     yield
 
 
-app = FastAPI(title="PQ Login", lifespan=lifespan)
-
-# The browser keeps the user's (encrypted) private key, so any script running on
-# this origin is a threat. Allow only our own files: no inline script or style,
-# no third-party hosts, no framing. /docs is excluded because Swagger UI needs
-# a CDN and inline script.
-CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-)
-CSP_EXEMPT_PREFIXES = ("/docs", "/redoc", "/openapi.json")
+app = FastAPI(title="PQ Login", docs_url="/docs", lifespan=lifespan)
+store = HandshakeStore(config.HANDSHAKE_TTL_SECONDS, config.MAX_PENDING_HANDSHAKES)
 
 
 @app.middleware("http")
-async def security_headers(request: Request, call_next):
+async def no_store(request: Request, call_next):
     response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "no-referrer")
-    if not request.url.path.startswith(CSP_EXEMPT_PREFIXES):
-        response.headers.setdefault("Content-Security-Policy", CSP)
-    if response.headers.get("content-type", "").startswith("application/json"):
-        response.headers.setdefault("Cache-Control", "no-store")  # challenges and tokens
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
 
-# --- helpers -----------------------------------------------------------------
+class Envelope(BaseModel):
+    handshake_id: str = Field(max_length=64)
+    ciphertext: str = Field(max_length=2 * core.CIPHERTEXT_BYTES)
+    nonce: str = Field(max_length=64)
+    data: str = Field(max_length=2 * core.MAX_SEALED_BYTES)
 
-def b64decode(value: str, field: str) -> bytes:
+
+def _open_request(endpoint: str, env: Envelope) -> tuple[dict, bytes, str]:
+    """Run the server half of the handshake and decrypt. The handshake is consumed first, whatever happens."""
+    taken = store.take(env.handshake_id)
+    if taken is None:
+        raise HTTPException(400, "unknown, used or expired handshake")
+    public_key, secret_key = taken
     try:
-        return base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError):
-        raise HTTPException(400, f"{field} is not valid base64")
+        ciphertext = core.b64d(env.ciphertext, exact=core.CIPHERTEXT_BYTES)
+        nonce = core.b64d(env.nonce, exact=core.NONCE_BYTES)
+        data = core.b64d(env.data, maximum=core.MAX_SEALED_BYTES)
+        shared = core.decaps(secret_key, ciphertext)  # a bad ciphertext yields a junk key, not an error
+        k_c2s, k_s2c = core.derive_keys(shared, public_key, ciphertext)
+        plain = core.open_sealed(
+            k_c2s, core.associated_data(b"req", endpoint.encode(), env.handshake_id.encode()), nonce, data
+        )
+        body = json.loads(plain)
+        if not isinstance(body, dict):
+            raise ValueError
+    except (core.ChannelError, ValueError):
+        raise HTTPException(400, "invalid envelope")
+    return body, k_s2c, env.handshake_id
 
 
-def b64encode(value: bytes) -> str:
-    return base64.b64encode(value).decode()
+def _seal_response(endpoint: str, key: bytes, hid: str, payload: dict) -> dict:
+    nonce, data = core.seal(
+        key, core.associated_data(b"resp", endpoint.encode(), hid.encode()), json.dumps(payload).encode()
+    )
+    return {"nonce": core.b64e(nonce), "data": core.b64e(data)}
 
 
-def check_username(username: str) -> str:
-    # fullmatch, not match: "$" would also accept a trailing newline, letting
-    # "alice\n" become a second account that looks identical to "alice".
-    if not USERNAME_RE.fullmatch(username):
-        raise HTTPException(400, "username must be 3-32 chars: letters, digits, _ . -")
-    return username
+def _credentials(body: dict) -> tuple[str, str]:
+    username, password = body.get("username"), body.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise HTTPException(400, "invalid envelope")
+    return username, password
+
+
+@app.get("/params")
+def params():
+    return {
+        "protocol": core.PROTOCOL.decode(),
+        "kem": core.KEM_NAME,
+        "aead": core.AEAD_NAME,
+        "kdf": core.KDF_NAME,
+        "public_key_bytes": core.PUBLIC_KEY_BYTES,
+        "ciphertext_bytes": core.CIPHERTEXT_BYTES,
+        "handshake_ttl_seconds": config.HANDSHAKE_TTL_SECONDS,
+    }
+
+
+@app.post("/channel/init")
+def channel_init():
+    try:
+        hid, public_key = store.create()
+    except StoreFull:
+        raise HTTPException(503, "too many pending handshakes, try again shortly")
+    return {"handshake_id": hid, "public_key": core.b64e(public_key)}
+
+
+@app.post("/register", status_code=201)
+def register(env: Envelope):
+    body, key, hid = _open_request("register", env)
+    username, password = _credentials(body)
+    if not db_username_ok(username):
+        raise HTTPException(400, "username must be 3-32 characters: letters, digits, _ . -")
+    if len(password) < config.MIN_PASSWORD_LENGTH or len(password.encode()) > config.MAX_PASSWORD_BYTES:
+        raise HTTPException(400, f"password must be at least {config.MIN_PASSWORD_LENGTH} characters")
+    if not db.create_user(username, passwords.hash_password(password)):
+        raise HTTPException(409, "username taken")
+    return _seal_response("register", key, hid, {"username": username})
+
+
+@app.post("/login")
+def login(env: Envelope):
+    body, key, hid = _open_request("login", env)
+    username, password = _credentials(body)
+    if len(password.encode()) > config.MAX_PASSWORD_BYTES:
+        raise HTTPException(401, "invalid credentials")
+    stored = db.get_password_hash(username) if db_username_ok(username) else None
+    if not passwords.verify_password(password, stored):
+        raise HTTPException(401, "invalid credentials")
+    token = secrets.token_urlsafe(32)
+    db.create_session(token, username, config.SESSION_TTL_SECONDS)
+    # The token travels inside the sealed reply, so it is not visible to a network observer
+    # at the application layer. Later requests present it as a bearer token (protect with TLS).
+    return _seal_response("login", key, hid, {"token": token, "expires_in": config.SESSION_TTL_SECONDS})
+
+
+def db_username_ok(username: str) -> bool:
+    return _USERNAME.fullmatch(username) is not None
 
 
 def current_user(authorization: str | None = Header(default=None)) -> str:
     if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "missing bearer token")
-    user = db.get_session_user(authorization.removeprefix("Bearer ").strip())
+        raise HTTPException(401, "not signed in")
+    user = db.session_user(authorization[7:])
     if user is None:
-        raise HTTPException(401, "invalid or expired session")
+        raise HTTPException(401, "not signed in")
     return user
-
-
-# --- schemas -----------------------------------------------------------------
-
-class RegisterIn(BaseModel):
-    username: str
-    public_key: str = Field(description="base64 ML-DSA-65 public key")
-    signature: str = Field(
-        description="base64 ML-DSA-65 signature over the registration message "
-        "(proof that the client holds the private key)"
-    )
-
-
-class ChallengeIn(BaseModel):
-    username: str
-
-
-class VerifyIn(BaseModel):
-    username: str
-    challenge: str = Field(description="base64 challenge returned by /login/challenge")
-    signature: str = Field(description="base64 ML-DSA-65 signature")
-
-
-# --- routes ------------------------------------------------------------------
-
-@app.get("/params")
-def params():
-    """What a client needs to know to produce a valid signature."""
-    return {
-        "algorithm": config.ALGORITHM,
-        "rp_id": config.RP_ID,
-        "context": config.SIGNING_CONTEXT.decode(),
-        "public_key_bytes": crypto.PUBLIC_KEY_SIZE,
-        "signature_bytes": crypto.SIGNATURE_SIZE,
-        "message_format": "for each of [b'pq-login-challenge', rp_id, username, "
-                          "challenge]: 2-byte big-endian length + bytes; concatenated",
-        "register_message_format": "same framing over [b'pq-login-register', rp_id, "
-                                   "username, public_key]",
-    }
-
-
-@app.post("/register", status_code=201)
-def register(body: RegisterIn):
-    username = check_username(body.username)
-    public_key = b64decode(body.public_key, "public_key")
-    if len(public_key) != crypto.PUBLIC_KEY_SIZE:
-        raise HTTPException(400, f"public_key must be {crypto.PUBLIC_KEY_SIZE} bytes")
-    # Proof of possession: only someone holding the private key can sign this, so
-    # nobody can register a public key they merely copied from somewhere else.
-    signature = b64decode(body.signature, "signature")
-    message = crypto.build_register_message(username, public_key)
-    if not crypto.verify_signature(public_key, message, signature):
-        raise HTTPException(400, "invalid proof of possession")
-    if not db.create_user(username, public_key):
-        raise HTTPException(409, "username already taken")
-    return {"username": username}
-
-
-@app.post("/login/challenge")
-def login_challenge(body: ChallengeIn):
-    username = check_username(body.username)
-    # Always issue a challenge, even for unknown users, so this endpoint does
-    # not reveal which usernames exist. /login/verify fails identically for
-    # unknown users and bad signatures.
-    challenge = db.issue_challenge(username)
-    return {"challenge": b64encode(challenge), "expires_in": config.CHALLENGE_TTL_SECONDS}
-
-
-@app.post("/login/verify")
-def login_verify(body: VerifyIn):
-    username = check_username(body.username)
-    challenge = b64decode(body.challenge, "challenge")
-    signature = b64decode(body.signature, "signature")
-
-    # Consume first: the challenge is burned whether or not the signature is
-    # good, so an attacker gets exactly one guess per challenge.
-    fresh = db.consume_challenge(challenge, username)
-    public_key = db.get_public_key(username)
-    message = crypto.build_message(challenge, username)
-
-    # Verify even when earlier checks failed (against a dummy key) so timing
-    # does not separate the failure reasons.
-    ok = crypto.verify_signature(public_key or bytes(crypto.PUBLIC_KEY_SIZE), message, signature)
-    if not (fresh and public_key and ok):
-        raise HTTPException(401, "authentication failed")
-
-    return {"token": db.create_session(username), "expires_in": config.SESSION_TTL_SECONDS}
-
-
-@app.post("/logout", status_code=204)
-def logout(authorization: str | None = Header(default=None)):
-    current_user(authorization)
-    db.delete_session(authorization.removeprefix("Bearer ").strip())
 
 
 @app.get("/me")
@@ -184,6 +151,8 @@ def me(user: str = Depends(current_user)):
     return {"username": user}
 
 
-# Must come last: a mount at "/" matches everything the API routes above did not.
-if config.CLIENT_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=config.CLIENT_DIR, html=True), name="client")
+@app.post("/logout", status_code=204)
+def logout(authorization: str | None = Header(default=None)):
+    if authorization and authorization.startswith("Bearer "):
+        db.delete_session(authorization[7:])
+    return Response(status_code=204)
